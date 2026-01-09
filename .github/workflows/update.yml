@@ -1,0 +1,15 @@
+name: Auto Deploy
+
+on:
+  # 1. 设置定时任务 (这里设的是每1小时一次)
+  schedule:
+    - cron: '0 * * * *'
+  # 2. 允许你手动点击按钮触发
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger Vercel
+        run: curl -X POST ${{ secrets.VERCEL_DEPLOY_HOOK }}
