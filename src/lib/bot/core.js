@@ -21,12 +21,18 @@ export const TYPE_LABELS = {
   thought: '想法',
   life: '生活',
 }
-const LINK_TYPES = ['article', 'paper', 'video', 'podcast', 'book', 'film', 'tool', 'music']
-const TEXT_TYPES = ['thought', 'life']
+// 按钮上直接显示 tag 本身（#video），与频道里看到的一致；顺序即按钮顺序。
+export const TYPES = Object.keys(TYPE_LABELS)
 
-const MARK = '📥 待发'
+const PENDING = '📥 待发'
+const PUBLISHED = '✅ 已发布'
 const NO_NOTE = '（还没写：回复这条消息写心得，或点下面的按钮）'
+const NO_NOTE_PUBLISHED = '（没写：回复这条消息可以补上，再回复一次就是改写）'
 const NO_TITLE = '（没抓到标题：回复时第一行写「标题：……」）'
+
+// Telegram 一条消息最多 4096 个字符，留一点余量。
+const POST_LIMIT = 3900
+const HIGHLIGHT_LIMIT = 800
 
 export function botConfig(env) {
   const clean = v => String(v ?? '').trim()
@@ -170,19 +176,31 @@ export async function fetchTitle(url, fetchImpl = fetch) {
   }
 }
 
-// ---------- 待发消息：写成文字 / 从文字读回 ----------
+// ---------- 卡片：机器人私聊里的「待发」「已发布」消息 ----------
+//
+// 两种卡片同一个格式，全部状态都在文字里：
+//   📥 待发 #video #youtube        ✅ 已发布 #video #youtube
+//   标题：……                       标题：……
+//   链接：……                       链接：……
+//   心得：……                       帖子：https://t.me/<频道>/<帖子号>
+//                                  心得：……
+// 回复「待发」卡片 = 写心得并发布；回复「已发布」卡片 = 改写那条帖子的心得。
 
-export function formatPrompt({ type, platform, title, url, note }) {
-  const lines = [`${MARK} #${type}${platform ? ` #${platform}` : ''}`, `标题：${title || NO_TITLE}`]
+export function formatCard({ status = 'pending', type, platform, title, url, note, link }) {
+  const published = status === 'published'
+  const lines = [`${published ? PUBLISHED : PENDING} #${type}${platform ? ` #${platform}` : ''}`, `标题：${title || NO_TITLE}`]
   if (url)
     lines.push(`链接：${url}`)
-  lines.push(`心得：${note || NO_NOTE}`)
+  if (published)
+    lines.push(`帖子：${link}`)
+  lines.push(`心得：${note || (published ? NO_NOTE_PUBLISHED : NO_NOTE)}`)
   return lines.join('\n')
 }
 
-export function parsePrompt(text) {
+export function parseCard(text) {
   const lines = String(text ?? '').split('\n')
-  if (!lines[0]?.startsWith(MARK))
+  const status = lines[0]?.startsWith(PENDING) ? 'pending' : lines[0]?.startsWith(PUBLISHED) ? 'published' : ''
+  if (!status)
     return null
   const tags = [...lines[0].matchAll(/#([a-z]+)/g)].map(m => m[1])
   const type = tags.find(t => t in TYPE_LABELS)
@@ -193,18 +211,24 @@ export function parsePrompt(text) {
   const field = name => head.find(l => l.startsWith(`${name}：`))?.slice(name.length + 1).trim() ?? ''
   const title = field('标题')
   const note = noteAt < 0 ? '' : [lines[noteAt].slice(3), ...lines.slice(noteAt + 1)].join('\n').trim()
+  const link = field('帖子')
+  const messageId = Number(/\/(\d+)$/.exec(link)?.[1] ?? 0)
+  if (status === 'published' && !messageId)
+    return null
   return {
+    status,
     type,
     platform: tags.find(t => t !== type) || '',
     title: title === NO_TITLE ? '' : title,
     url: field('链接'),
-    note: note === NO_NOTE ? '' : note,
+    note: note === NO_NOTE || note === NO_NOTE_PUBLISHED ? '' : note,
+    ...(status === 'published' ? { link, messageId } : {}),
   }
 }
 
+// 全部类型都列出来，当前的那个打勾：不会因为「当前类型不在按钮里」而选错。
 function keyboard(draft) {
-  const types = draft.url ? LINK_TYPES : TEXT_TYPES
-  const buttons = types.filter(t => t !== draft.type).map(t => ({ text: TYPE_LABELS[t], callback_data: `t:${t}` }))
+  const buttons = TYPES.map(t => ({ text: t === draft.type ? `✓ #${t}` : `#${t}`, callback_data: `t:${t}` }))
   const rows = []
   for (let i = 0; i < buttons.length; i += 4)
     rows.push(buttons.slice(i, i + 4))
@@ -217,15 +241,49 @@ function keyboard(draft) {
   }
 }
 
-// 频道帖子的最终文字：标题 + tag / 心得 / 链接（POSTING.md 的格式）。
-export function composePost({ type, platform, title, note, url }) {
+const escapeHtml = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+
+// 标注：[{ text, note }]。原文里的 # 换成全角，免得被 Telegram 当成 tag。
+export function cleanHighlights(list) {
+  if (!Array.isArray(list))
+    return []
+  return list
+    .map(h => ({
+      text: String(h?.text ?? '').replace(/\s+/g, ' ').replace(/#/g, '＃').trim(),
+      note: String(h?.note ?? '').trim(),
+    }))
+    .filter(h => h.text)
+    .map(h => ({ ...h, text: h.text.length > HIGHLIGHT_LIMIT ? `${h.text.slice(0, HIGHLIGHT_LIMIT)}…` : h.text }))
+}
+
+// 频道帖子的最终内容（Telegram HTML）：标题 + tag / 心得 / 标注（引用块 + 批注）/ 链接。
+// 就是 POSTING.md 的格式；标注太多放不下时，从后面截掉并注明。
+export function composePost({ type, platform, title, note, url, highlights }) {
   let fallback = '无题'
   try {
     fallback = url ? new URL(url).hostname.replace(/^www\./, '') : fallback
   }
   catch {}
   const head = `${cleanTitle(title) || fallback} #${type}${platform ? ` #${platform}` : ''}`
-  return [head, String(note ?? '').trim(), url].filter(Boolean).join('\n')
+  const body = String(note ?? '').trim()
+  const all = cleanHighlights(highlights)
+
+  let used = head.length + body.length + String(url ?? '').length + 3
+  const quotes = []
+  let shown = 0
+  for (const h of all) {
+    const cost = h.text.length + h.note.length + 2
+    if (used + cost > POST_LIMIT)
+      break
+    used += cost
+    shown += 1
+    quotes.push(`<blockquote>${escapeHtml(h.text)}</blockquote>`)
+    if (h.note)
+      quotes.push(escapeHtml(h.note))
+  }
+  if (shown < all.length)
+    quotes.push(`（另有 ${all.length - shown} 条标注没有放进来）`)
+  return [escapeHtml(head), escapeHtml(body), ...quotes, escapeHtml(url)].filter(Boolean).join('\n')
 }
 
 // 回复里可以顺手改标题和类型：
@@ -272,42 +330,71 @@ const HELP = [
   '把链接发给我（YouTube、文章、论文、播客、GitHub……），我会抓标题、猜类型，回一条「待发」消息。',
   '',
   '• 回复那条消息 = 写心得，写完就发到频道',
+  '• 发出去之后，再回复「已发布」那条消息 = 改写帖子里的心得',
   '• 回复的第一行写「标题：xxx」可以换标题，开头写 #paper 之类可以换类型',
+  '• 按钮上是全部类型的 tag，打勾的是当前类型',
   '• 链接后面直接跟一段话，这段话就是心得',
   '• 只发文字（没有链接）= 一条想法或生活帖',
 ].join('\n')
 
-async function publish(draft, { config, tg }) {
-  const sent = await tg('sendMessage', { chat_id: `@${config.channel}`, text: composePost(draft) })
-  return `https://t.me/${config.channel}/${sent.message_id}`
+// 发到频道，返回帖子的链接与帖子号。
+export async function publish(draft, { config, tg }) {
+  const sent = await tg('sendMessage', { chat_id: `@${config.channel}`, text: composePost(draft), parse_mode: 'HTML' })
+  return { link: `https://t.me/${config.channel}/${sent.message_id}`, messageId: sent.message_id }
 }
 
-// 把一条草稿交给主人确认：私聊里发一条带按钮的「待发」消息。
+// 改写一条已经发出去的帖子。内容没变时 Telegram 会报错，当作成功。
+export async function republish(draft, messageId, { config, tg }) {
+  try {
+    await tg('editMessageText', { chat_id: `@${config.channel}`, message_id: messageId, text: composePost(draft), parse_mode: 'HTML' })
+  }
+  catch (err) {
+    if (!/not modified/i.test(String(err.message)))
+      throw err
+  }
+  return { link: `https://t.me/${config.channel}/${messageId}`, messageId }
+}
+
+const noPreview = { link_preview_options: { is_disabled: true } }
+
+// 把一条草稿交给主人确认：私聊里发一条带按钮的「待发」卡片。
 export async function sendPrompt(draft, { config, tg }) {
-  return tg('sendMessage', {
-    chat_id: config.ownerId,
-    text: formatPrompt(draft),
-    reply_markup: keyboard(draft),
-    link_preview_options: { is_disabled: true },
+  return tg('sendMessage', { chat_id: config.ownerId, text: formatCard(draft), reply_markup: keyboard(draft), ...noPreview })
+}
+
+// 自动发出去的帖子（歌、star）也在私聊里留一张「已发布」卡片：回复它就能补心得。
+export async function notifyPublished(draft, link, { config, tg }) {
+  if (!config.ownerId)
+    return
+  return tg('sendMessage', { chat_id: config.ownerId, text: formatCard({ ...draft, status: 'published', link }), ...noPreview })
+}
+
+// 把私聊里的卡片改成「已发布」。
+function showPublished(draft, link, cardMsg, { tg }) {
+  return tg('editMessageText', {
+    chat_id: cardMsg.chat.id,
+    message_id: cardMsg.message_id,
+    text: formatCard({ ...draft, status: 'published', link }),
+    ...noPreview,
   })
 }
 
-async function finish(draft, promptMsg, ctx) {
-  const link = await publish(draft, ctx)
-  await ctx.tg('editMessageText', {
-    chat_id: promptMsg.chat.id,
-    message_id: promptMsg.message_id,
-    text: `✅ 已发布 #${draft.type}\n${draft.title || draft.url}\n${link}`,
-    link_preview_options: { is_disabled: true },
-  })
+async function finish(draft, cardMsg, ctx) {
+  const { link } = await publish(draft, ctx)
+  await showPublished(draft, link, cardMsg, ctx)
+}
+
+async function revise(draft, cardMsg, ctx) {
+  const { link } = await republish(draft, draft.messageId, ctx)
+  await showPublished(draft, link, cardMsg, ctx)
 }
 
 async function onCallback(query, ctx) {
   const { config, tg } = ctx
   const msg = query.message
-  const draft = parsePrompt(msg?.text)
+  const draft = parseCard(msg?.text)
   const answer = text => tg('answerCallbackQuery', { callback_query_id: query.id, text })
-  if (String(query.from?.id) !== config.ownerId || !draft)
+  if (String(query.from?.id) !== config.ownerId || draft?.status !== 'pending')
     return answer('这条消息已经处理过了')
 
   if (query.data === 'drop') {
@@ -320,16 +407,18 @@ async function onCallback(query, ctx) {
   }
   const type = /^t:([a-z]+)$/.exec(query.data || '')?.[1]
   if (type && type in TYPE_LABELS) {
+    if (type === draft.type)
+      return answer(`已经是 #${type}`)
     const guessed = draft.url ? guessType(draft.url) : { type: '', platform: '' }
     const next = { ...draft, type, platform: guessed.type === type ? guessed.platform : '' }
     await tg('editMessageText', {
       chat_id: msg.chat.id,
       message_id: msg.message_id,
-      text: formatPrompt(next),
+      text: formatCard(next),
       reply_markup: keyboard(next),
-      link_preview_options: { is_disabled: true },
+      ...noPreview,
     })
-    return answer(`类型改为 ${TYPE_LABELS[type]}`)
+    return answer(`类型改为 #${type}`)
   }
   return answer('')
 }
@@ -350,12 +439,13 @@ async function onMessage(msg, ctx) {
   if (/^\/(start|help)\b/.test(text))
     return say(HELP)
 
-  // 回复一条待发消息 = 写心得并发布。
-  const pending = parsePrompt(msg.reply_to_message?.text)
-  if (pending && msg.reply_to_message.from?.is_bot) {
+  // 回复「待发」卡片 = 写心得并发布；回复「已发布」卡片 = 改写那条帖子的心得。
+  const card = parseCard(msg.reply_to_message?.text)
+  if (card && msg.reply_to_message.from?.is_bot) {
     if (!text)
       return say('心得要用文字回复。')
-    return finish(applyReply(pending, text), msg.reply_to_message, ctx)
+    const next = applyReply(card, text)
+    return card.status === 'published' ? revise(next, msg.reply_to_message, ctx) : finish(next, msg.reply_to_message, ctx)
   }
 
   const url = firstUrl(msg)
@@ -383,13 +473,16 @@ export async function handleUpdate(update, ctx) {
 
 // ---------- 其它来源直接投稿（Folo、快捷指令、脚本） ----------
 
-// body: { url, title?, note?, type?, publish? }，也接受 Folo Actions 的 webhook
-// 形状 { entry: { title, url }, feed, view }。
-// 有心得（或 publish: true）就直接发频道；没有就在私聊里问。
+// body: { url, title?, note?, type?, highlights?: [{ text, note? }], publish?, messageId? }
+// 也接受 Folo Actions 的 webhook 形状 { entry: { title, url }, feed, view }。
+//   - 带 messageId：改写那条已经发出去的帖子（再次投稿 = 更新，不会多出一条）
+//   - 有心得或标注，或 publish: true：直接发频道
+//   - 都没有：在私聊里问心得
 export async function ingest(body, ctx) {
   const entry = body?.entry && typeof body.entry === 'object' ? body.entry : body ?? {}
   const rawUrl = String(entry.url ?? '').trim()
   const note = String(body?.note ?? '').trim()
+  const highlights = cleanHighlights(body?.highlights)
   if (rawUrl && !/^https?:\/\//i.test(rawUrl))
     throw new Error('url 必须是 http(s) 链接')
   if (!rawUrl && !note && !entry.title)
@@ -404,9 +497,13 @@ export async function ingest(body, ctx) {
     title: cleanTitle(entry.title) || (url ? await ctx.fetchTitle(url) : ''),
     url,
     note,
+    highlights,
   }
-  if (note || body?.publish === true)
-    return { mode: 'published', link: await publish(draft, ctx) }
+  const messageId = Number.isInteger(body?.messageId) && body.messageId > 0 ? body.messageId : 0
+  if (messageId)
+    return { mode: 'updated', ...await republish(draft, messageId, ctx) }
+  if (note || highlights.length || body?.publish === true)
+    return { mode: 'published', ...await publish(draft, ctx) }
   await sendPrompt(draft, ctx)
   return { mode: 'prompted' }
 }
