@@ -32,7 +32,8 @@ export async function GET(Astro) {
       scope: 'user-library-read',
       state,
     }).toString()
-    return Response.redirect(auth.toString(), 302)
+    // 不用 Response.redirect：它的响应头不可修改，站点的中间件再往上加缓存头时会抛错（500）。
+    return new Response(null, { status: 302, headers: { 'location': auth.toString(), 'cache-control': 'no-store' } })
   }
 
   if (!sameSecret(Astro.url.searchParams.get('state'), state))
