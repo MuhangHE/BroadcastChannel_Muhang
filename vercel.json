@@ -1,5 +1,14 @@
 {
   "rewrites": [
-    { "source": "/static/:path*", "destination": "/api/static" }
+    {
+      "source": "/static/:path*",
+      "destination": "/api/static"
+    }
+  ],
+  "crons": [
+    {
+      "path": "/bot/poll",
+      "schedule": "0 3 * * *"
+    }
   ]
 }
