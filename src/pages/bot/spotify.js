@@ -1,6 +1,6 @@
 // Spotify 一次性授权，拿 refresh token（没有数据库，所以拿到后由你手动填进环境变量）。
 //   1. 打开 /bot/spotify?key=<BOT_SECRET> → 跳到 Spotify 授权页
-//   2. 同意后跳回这里，页面上显示 refresh token
+//   2. 同意后跳回这里，页面上显示「授权时刻.refresh token」
 //   3. 把它填进 Vercel 的 SPOTIFY_REFRESH_TOKEN，重新部署
 // Spotify 应用里登记的 Redirect URI 必须是 https://<本站域名>/bot/spotify。
 // refresh token 的有效期是 6 个月，到期后重做一遍。
@@ -51,11 +51,13 @@ export async function GET(Astro) {
   if (!res.ok || !data.refresh_token)
     return text(`换取 token 失败：${data.error_description || data.error || res.status}`, 502)
 
+  // 前面的数字是此刻的时间：机器人只发这个时刻之后收藏的歌，以前的收藏不会被翻出来。
   return text([
-    '授权成功。把下面这一行填进 Vercel 的环境变量 SPOTIFY_REFRESH_TOKEN，然后重新部署：',
+    '授权成功。把下面这一整行（数字、点、后面的字符都要）填进 Vercel 的环境变量 SPOTIFY_REFRESH_TOKEN，然后重新部署：',
     '',
-    data.refresh_token,
+    `${Date.now()}.${data.refresh_token}`,
     '',
+    '从现在起收藏的歌才会同步，以前的收藏不会发。',
     '这个 token 能读取你的 Spotify 收藏，不要发给别人。它 6 个月后过期，到时重新打开本页面即可。',
   ].join('\n'))
 }
