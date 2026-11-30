@@ -103,6 +103,8 @@ export function guessType(url) {
     if (re.test(host))
       return { type, platform }
   }
+  if (doiOf(url))
+    return { type: 'paper', platform: '' }
   return { type: 'article', platform: '' }
 }
 
@@ -148,11 +150,61 @@ function metaContent(html, key) {
   return tag ? /content=["']([^"']*)["']/i.exec(tag)?.[1] ?? '' : ''
 }
 
-// 抓标题：YouTube / Spotify 走 oEmbed（不用密钥），其余读网页的 og:title / <title>。
-// 抓不到返回空串，由用户在回复里补。
+// 链接里的 DOI：doi.org/10.x/…，或出版社页面路径里的 /doi/10.x/…（Wiley、ACS、Science、PNAS、T&F 等）。
+export function doiOf(url) {
+  try {
+    const u = new URL(url)
+    const path = decodeURIComponent(u.pathname)
+    const m = /(?:^(?:\/doi)?|\/doi(?:\/[a-z]+)?)\/(10\.\d{4,9}\/\S+)$/i.exec(path)
+    if (!m || (!/(^|\.)doi\.org$/i.test(u.hostname) && !/\/doi\//i.test(path)))
+      return ''
+    return m[1].replace(/[.,;]+$/, '')
+  }
+  catch {
+    return ''
+  }
+}
+
+// 消息里不带链接、只有 DOI 文本（「10.1016/…」或「doi:10.1016/…」）。
+export const BARE_DOI_RE = /(?:\bdoi:\s*)?\b(10\.\d{4,9}\/[^\s"<>]+[^\s"<>.,;)）】])/i
+
+const stripMarkup = s => decodeEntities(String(s ?? '').replace(/<[^>]+>/g, ''))
+
+// DOI 的标题直接问元数据库，不去开出版社的网页（Elsevier、ACS 等会拦机器人，
+// doi.org 的多次跳转也常常超时）。Crossref 管绝大多数期刊，DataCite 管 arXiv、Zenodo。
+async function doiTitle(doi, fetchImpl, opts) {
+  const id = encodeURIComponent(doi)
+  try {
+    const res = await fetchImpl(`https://api.crossref.org/works/${id}`, opts)
+    if (res.ok) {
+      const { message } = await res.json()
+      const title = cleanTitle(stripMarkup(message?.title?.[0]))
+      const sub = cleanTitle(stripMarkup(message?.subtitle?.[0]))
+      if (title)
+        return sub ? `${title}: ${sub}` : title
+    }
+  }
+  catch {}
+  try {
+    const res = await fetchImpl(`https://api.datacite.org/dois/${id}`, opts)
+    if (res.ok)
+      return cleanTitle(stripMarkup((await res.json()).data?.attributes?.titles?.[0]?.title))
+  }
+  catch {}
+  return ''
+}
+
+// 抓标题：DOI 走 Crossref / DataCite，YouTube / Spotify 走 oEmbed（都不用密钥），
+// 其余读网页的 og:title / <title>。抓不到返回空串，由用户在回复里补。
 export async function fetchTitle(url, fetchImpl = fetch) {
   const opts = { headers: { 'user-agent': 'Mozilla/5.0 (compatible; BroadcastChannelBot/1.0)', 'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8' }, redirect: 'follow', signal: AbortSignal.timeout(5000) }
   try {
+    const doi = doiOf(url)
+    if (doi) {
+      const title = await doiTitle(doi, fetchImpl, opts)
+      if (title)
+        return title
+    }
     const host = new URL(url).hostname.toLowerCase()
     const oembed = /(^|\.)(youtube\.com|youtu\.be)$/.test(host)
       ? `https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(url)}`
@@ -334,6 +386,7 @@ const HELP = [
   '• 回复的第一行写「标题：xxx」可以换标题，开头写 #paper 之类可以换类型',
   '• 按钮上是全部类型的 tag，打勾的是当前类型',
   '• 链接后面直接跟一段话，这段话就是心得',
+  '• 只发一个 DOI（10.xxxx/… 或 doi:10.xxxx/…）也行，当论文处理',
   '• 只发文字（没有链接）= 一条想法或生活帖',
 ].join('\n')
 
@@ -448,10 +501,12 @@ async function onMessage(msg, ctx) {
     return card.status === 'published' ? revise(next, msg.reply_to_message, ctx) : finish(next, msg.reply_to_message, ctx)
   }
 
-  const url = firstUrl(msg)
+  const link = firstUrl(msg)
+  const bareDoi = link ? null : BARE_DOI_RE.exec(text)
+  const url = link || (bareDoi ? `https://doi.org/${bareDoi[1]}` : '')
   if (url) {
     const clean = cleanUrl(url)
-    const note = text.replace(url, '').trim()
+    const note = text.replace(bareDoi ? bareDoi[0] : url, '').trim()
     const title = await ctx.fetchTitle(clean)
     return sendPrompt({ ...guessType(clean), title, url: clean, note }, ctx)
   }

@@ -6,6 +6,8 @@ import {
   cleanTitle,
   cleanUrl,
   composePost,
+  doiOf,
+  fetchTitle,
   formatCard,
   guessType,
   handleUpdate,
@@ -48,6 +50,45 @@ test('cleanTitle / cleanUrl', () => {
   assert.equal(cleanTitle('对话  张朝阳 #创业 #成功'), '对话 张朝阳')
   assert.equal(cleanTitle('C# 入门 - YouTube'), 'C＃ 入门')
   assert.equal(cleanUrl('https://www.youtube.com/watch?v=abc&si=xyz&utm_source=x'), 'https://www.youtube.com/watch?v=abc')
+})
+
+test('doiOf finds the DOI in doi.org and publisher links', () => {
+  assert.equal(doiOf('https://doi.org/10.1016/j.cell.2020.01.001'), '10.1016/j.cell.2020.01.001')
+  assert.equal(doiOf('https://dx.doi.org/10.1364/OE.27.000001'), '10.1364/OE.27.000001')
+  assert.equal(doiOf('https://pubs.acs.org/doi/10.1021/acs.nanolett.0c01234'), '10.1021/acs.nanolett.0c01234')
+  assert.equal(doiOf('https://onlinelibrary.wiley.com/doi/full/10.1002/adma.201906754'), '10.1002/adma.201906754')
+  assert.equal(doiOf('https://www.nature.com/articles/s41586-020-2649-2'), '')
+  assert.equal(doiOf('https://example.com/10.1000/x'), '')
+  assert.deepEqual(guessType('https://www.tandfonline.com/doi/full/10.1080/1234'), { type: 'paper', platform: '' })
+})
+
+function fakeFetch(routes) {
+  const seen = []
+  const impl = async (url) => {
+    seen.push(url)
+    const hit = Object.entries(routes).find(([k]) => url.startsWith(k))
+    if (!hit)
+      return { ok: false, status: 404, headers: new Headers(), json: async () => ({}), text: async () => '' }
+    return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => hit[1], text: async () => '' }
+  }
+  return { impl, seen }
+}
+
+test('fetchTitle asks Crossref for DOIs instead of the publisher page', async () => {
+  const { impl, seen } = fakeFetch({ 'https://api.crossref.org/works/10.1016%2Fj.cell.2020.01.001': { message: { title: ['All-Optical <i>in vivo</i> Imaging &amp; More'], subtitle: [] } } })
+  assert.equal(await fetchTitle('https://doi.org/10.1016/j.cell.2020.01.001', impl), 'All-Optical in vivo Imaging & More')
+  assert.deepEqual(seen, ['https://api.crossref.org/works/10.1016%2Fj.cell.2020.01.001'])
+})
+
+test('fetchTitle falls back to DataCite for arXiv / Zenodo DOIs', async () => {
+  const { impl } = fakeFetch({ 'https://api.datacite.org/dois/': { data: { attributes: { titles: [{ title: 'Attention Is All You Need' }] } } } })
+  assert.equal(await fetchTitle('https://doi.org/10.48550/arXiv.1706.03762', impl), 'Attention Is All You Need')
+})
+
+test('a bare DOI in the message becomes a doi.org paper link', async () => {
+  const c = ctx()
+  await handleUpdate({ message: { message_id: 1, from: fromOwner, chat, text: 'doi:10.1016/j.cell.2020.01.001 很漂亮的成像' } }, c)
+  assert.equal(c.calls[0].text, '📥 待发 #paper\n标题：抓到的标题\n链接：https://doi.org/10.1016/j.cell.2020.01.001\n心得：很漂亮的成像')
 })
 
 test('cards round-trip, including multi-line notes', () => {
